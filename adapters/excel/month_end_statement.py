@@ -14,17 +14,22 @@ import re
 
 from openpyxl import load_workbook
 from openpyxl.comments import Comment
-from openpyxl.utils.cell import quote_sheetname
+from openpyxl.utils.cell import get_column_letter, quote_sheetname
+from openpyxl.styles.cell_style import StyleArray
 from openpyxl.worksheet.hyperlink import Hyperlink
+from adapters.excel.text_safe import force_text_formulas, set_text
 
+from adapters.excel.companion_sheets import (
+    HEADER_ROW, add_presence_column, is_generated_companion, write_detail_sheet, write_review_sheet,
+)
 from adapters.excel.reader import (
-    _first, _header, _is_summary_label, _select_prior_sheets, _statement_auxiliary_kind,
+    _period_from_sheet_title, _first, _header, _is_blank, _is_summary_label, _select_prior_sheets, _statement_row_kinds,
 )
 from domain.models import Status, DataQuality
 from domain.normalization import parse_amount, parse_literal_amount_formula
 from application.month_end_plan import build_month_end_plan
 from adapters.excel.month_end_status import (
-    find_status_column, prepare_status_header, write_status,
+    find_status_column, is_generated_status, link_note_text, prepare_status_header, write_status,
 )
 from domain.period import AccountingPeriod
 
@@ -37,48 +42,73 @@ _PRIOR_HEADERS=[
 ]
 
 
+STATEMENT_SUFFIX=" 당월명세서"
+
+
+def statement_sheet_name(period:AccountingPeriod)->str:
+    """'26.11 당월명세서': the month stays first so next month can still find this sheet by its month."""
+    return period.short_label+STATEMENT_SUFFIX
+
+
+_SHEET_RANGE_REF=re.compile(r"(?:'[^'!]+:[^'!]+'|[^\s'!:=(),+\-*/&<>^]+:[^\s'!:=(),+\-*/&<>^]+)!")
+
+
+def _formula_texts(wb):
+    """Every formula and defined-name text in the workbook (to see which sheets are still referenced)."""
+    texts=[str(dn.value) for dn in wb.defined_names.values()]
+    for sheet in wb.worksheets:
+        texts+=[str(dn.value) for dn in sheet.defined_names.values()]
+        for row in sheet.iter_rows():
+            for cell in row:
+                if isinstance(cell.value,str) and cell.value.startswith("="):
+                    texts.append(cell.value)
+    return texts
+
+
+def _put_first(wb, ws, notices):
+    """Make the statement the first tab, unless a formula spans a range of sheets (order matters there)."""
+    if wb.index(ws)==0:
+        return
+    for sheet in wb.worksheets:
+        for row in sheet.iter_rows():
+            for cell in row:
+                if isinstance(cell.value,str) and cell.value.startswith("=") and _SHEET_RANGE_REF.search(cell.value):
+                    notices.append("양식에 여러 시트를 묶어 계산하는 수식이 있어 시트 순서를 바꾸지 않았습니다. "
+                                   f"당월 명세서는 '{ws.title}' 시트입니다.")
+                    return
+    wb.move_sheet(ws,offset=-wb.index(ws))
+    for sheet in wb.worksheets:
+        sheet.sheet_view.tabSelected=sheet is ws
+
+
 def _amount(value):
     value=Decimal(value)
     return int(value) if value == value.to_integral_value() else float(value)
 
 
-def _is_blank_row(values):
-    """Treat truly empty cells and whitespace-only text as an empty template row."""
-    return all(value is None or (isinstance(value,str) and not value.strip())
-               for value in values)
+class _AsText(str):
+    """A value that must be written as text even when it starts with "=" (a copied formula)."""
 
 
-def _is_blank_business_row(values, fields):
-    """Ignore visually empty template rows, including rows whose amount formula/value is zero.
+def _stale_status_columns(sheet, header, business_columns):
+    """Columns that only hold status words this program wrote in an earlier month.
 
-    A zero amount by itself is not a transaction. A row with any vendor, date,
-    or description data remains a business row and is still validated normally.
+    Such a column (no header, every value one of our own status labels) is last
+    month's output, not the owner's notes, and must not be copied into the new
+    month: it would show last month's status next to this month's rows.
+    A column with any free-form text or its own header is never touched.
     """
-    identity_columns=(fields.get("code"),fields.get("name"),fields.get("date"),
-                      fields.get("desc"))
-    for column in identity_columns:
-        if not column:
-            continue
-        value=values[column-1] if column-1 < len(values) else None
-        if (value is not None
-                and not (isinstance(value,str) and
-                         (not value.strip() or value.strip().startswith("=")))):
-            return False
-
-    amount_column=fields.get("amount")
-    if amount_column:
-        amount=values[amount_column-1] if amount_column-1 < len(values) else None
-        if amount is None or (isinstance(amount,str) and not amount.strip()):
-            return True
-        if isinstance(amount,(int,float,Decimal)) and not isinstance(amount,bool) and amount==0:
-            return True
-        # Excel often leaves formulas such as =IF(...,"",0) or =0 in unused
-        # template rows. With no date/vendor/description, the formula is not
-        # evidence of a transaction and must not block statement generation.
-        if isinstance(amount,str) and amount.strip().startswith("="):
-            return True
-        return False
-    return True
+    found={}
+    for row in sheet.iter_rows(min_row=header+1):
+        for cell in row:
+            if cell.column in business_columns or _is_blank(cell.value):
+                continue
+            found.setdefault(cell.column,[]).append(cell.value)
+    return {
+        column for column,values in found.items()
+        if _is_blank(sheet.cell(header,column).value)
+        and all(is_generated_status(value) for value in values)
+    }
 
 
 def _change_heading(sheet, header_row, previous, current):
@@ -142,8 +172,7 @@ def _template_shapes(sheet, header, fields, auxiliary_rows=()):
     for row in sheet.iter_rows(min_row=header+1):
         if row[0].row in auxiliary_rows:
             continue
-        if (row[desc-1].value not in (None, "") and row[amount-1].value not in (None, "")
-                and not (isinstance(row[desc-1].value,str) and not row[desc-1].value.strip())
+        if (row[desc-1].value is not None and row[amount-1].value is not None
                 and not _is_summary_label(row[desc-1].value)):
             if detail is None:
                 detail=row
@@ -153,16 +182,15 @@ def _template_shapes(sheet, header, fields, auxiliary_rows=()):
             if row[code-1].value and row[name-1].value and subtotal is None:
                 subtotal=row
     if detail is None:
-        raise ValueError("전월 명세서에서 양식으로 사용할 상세 행을 찾지 못했습니다.")
-    if grouped and subtotal is None:
-        raise ValueError("거래처코드가 소계에만 있는 양식인데 유효한 소계 행을 찾지 못했습니다.")
+        raise ValueError("전월 명세서에서 양식으로 사용할 상세 행을 찾지 못했습니다. 적요와 금액이 모두 있는 거래 행이 하나 이상 필요합니다.")
     def styles(row):
         return ([copy(c._style) for c in row],
                 copy(sheet.row_dimensions[row[0].row]))
     return (grouped,styles(detail),styles(subtotal) if subtotal else styles(detail),
             ("date" if fields["date"] and subtotal
              and _is_summary_label(subtotal[fields["date"]-1].value) else "desc"),
-            detail[fields["date"]-1].value if fields["date"] else None)
+            detail[fields["date"]-1].value if fields["date"] else None,
+            grouped and subtotal is None)
 
 
 
@@ -190,9 +218,11 @@ def write_month_end_statement(path, prior_paths, results, new_items, issues, per
         if len(selected)!=1:
             raise ValueError("당월 양식으로 복사할 전월 명세서 시트를 하나만 식별해야 합니다.")
         original,header,headers=selected[0]
-        target_name=f"{period.year%100:02d}.{period.month:02d}"
-        if any(ws.title==target_name for ws in wb.worksheets):
-            raise ValueError(f"양식 파일에 당월 시트({target_name})가 이미 있습니다. 중복 생성을 중단합니다.")
+        target_name=statement_sheet_name(period)
+        clash=[sheet.title for sheet in wb.worksheets
+               if sheet.title==target_name or _period_from_sheet_title(sheet.title)==period]
+        if clash:
+            raise ValueError(f"양식 파일에 당월 시트({clash[0]})가 이미 있습니다. 그 시트를 삭제하거나 이름을 바꾼 뒤 다시 실행해 주세요.")
         fields={
             "code":_first(headers,"거래처코드","거래처 코드","코드"),
             "name":_first(headers,"거래처명","거래처","업체명"),
@@ -205,59 +235,70 @@ def write_month_end_statement(path, prior_paths, results, new_items, issues, per
         auxiliary_columns={"vendor_code":fields["code"],"vendor_name":fields["name"],
                            "date":fields["date"],"description":fields["desc"],
                            "amount":fields["amount"]}
-        auxiliary_rows={}
-        for row in original.iter_rows(min_row=header+1):
-            values=[cell.value for cell in row]
-            # Decide whether the row is blank before classifying notes. The
-            # auxiliary-row detector intentionally treats any non-empty cell
-            # as a possible note, including formatting/formula residue in
-            # otherwise unused rows.
-            if _is_blank_business_row(values,fields):
-                continue
-            kind=_statement_auxiliary_kind(values,auxiliary_columns)
-            if kind:
-                auxiliary_rows[row[0].row]=kind
-        grouped,detail_style,subtotal_style,subtotal_label,sample_date=_template_shapes(
+        auxiliary_rows=_statement_row_kinds(
+            [(row[0].row,[cell.value for cell in row])
+             for row in original.iter_rows(min_row=header+1)],
+            auxiliary_columns,
+        )
+        grouped,detail_style,subtotal_style,subtotal_label,sample_date,no_subtotal_sample=_template_shapes(
             original,header,fields,auxiliary_rows
         )
+        # Rows that cannot be read are never a reason to stop: they are kept as they were,
+        # left out of the reconciliation, and listed so the user can look at them.
+        held={}
+        notices=[]
+        unmerged_rows={}
+        def hold(idx,reason):
+            if idx in unmerged_rows:
+                # The value may have been hidden behind a merge, which is why it reads as empty.
+                reason=f"{reason} (병합 셀 {unmerged_rows[idx]}에 가려진 값일 수 있음)"
+            held.setdefault(idx,reason)
+        if no_subtotal_sample:
+            notices.append("전월 명세서에서 거래처 소계 행을 찾지 못해, 새로 만드는 소계 행은 상세 행과 같은 서식으로 만들었습니다. "
+                           "소계 행은 날짜·적요·거래처명 열 중 한 곳에 '소계'라고 적고 같은 행에 거래처코드·거래처명이 있어야 인식됩니다.")
 
         # Retain the original worksheet object, not a worksheet copy:
         # openpyxl's copy_worksheet loses drawings and some sheet properties.
         # Only data cell values and the period heading are changed in the output.
         ws=original
         if ws.protection.sheet:
-            raise ValueError("잠금 설정된 명세서 시트는 양식을 유지한 채 자동 편집할 수 없습니다.")
+            raise ValueError(f"'{ws.title}' 시트가 보호(잠금)되어 있습니다. Excel의 검토 > 시트 보호 해제 후 다시 저장해 주세요.")
         if ws._images or ws._charts or ws._pivots:
-            raise ValueError("이미지·차트·피벗이 포함된 양식은 보존 여부를 확인할 수 없어 자동 생성을 중단합니다.")
+            raise ValueError(f"'{ws.title}' 시트에 이미지·차트·피벗이 있어 양식을 안전하게 보존할 수 없습니다. 해당 개체를 제거한 복사본으로 다시 실행해 주세요.")
         auxiliary_merges=[]
-        for region in ws.merged_cells.ranges:
+        for region in list(ws.merged_cells.ranges):
             if region.max_row>header:
                 if all(idx in auxiliary_rows for idx in range(region.min_row,region.max_row+1)):
                     auxiliary_merges.append(copy(region))
                 else:
-                    raise ValueError("명세서 본문에 병합 셀이 있어 양식 변경 없이 자동 생성할 수 없습니다.")
+                    # Rows are rebuilt, so a merge across transaction rows cannot follow them.
+                    # Only the new file loses the merge; the original is never touched.
+                    ws.unmerge_cells(region.coord)
+                    for merged_row in range(region.min_row,region.max_row+1):
+                        unmerged_rows[merged_row]=region.coord
+                    notices.append(f"명세서 본문의 병합 셀({region.coord})은 행이 다시 만들어지는 과정에서 유지할 수 없어 "
+                                   "새 파일에서만 병합을 해제했습니다. 병합된 칸에 가려져 있던 값은 읽을 수 없습니다.")
         if ws.tables:
-            raise ValueError("엑셀 표(Table)로 지정된 명세서는 표 범위 보존을 위해 자동 생성을 중단합니다.")
+            raise ValueError("명세서가 엑셀 '표(Table)'로 지정되어 있어 행 수가 바뀌면 표 범위가 깨집니다. 표 디자인 > 범위로 변환 후 다시 실행해 주세요.")
         # The selected month is replaced *only in the newly saved workbook*.
         # Keep all other workbook sheets, their styles, print settings and layouts.
         source_sheet=ws.title
         ws.title=target_name
         last_template_row=ws.max_row
+        unclear_rows=set()
         # Auxiliary rows are excluded from accounting and restored below the table.
         for row in ws.iter_rows(min_row=header+1,max_row=last_template_row):
             if row[0].row in auxiliary_rows:
                 continue
             values=[cell.value for cell in row]
-            if _is_blank_row(values) or _is_blank_business_row(values,fields):
+            if all(_is_blank(value) for value in values):
                 continue
             if any(_is_summary_label(values[i-1]) for i in (fields["date"],fields["desc"],fields["name"]) if i):
                 continue
-            if values[fields["desc"]-1] is not None and values[fields["amount"]-1] is not None:
+            if not _is_blank(values[fields["desc"]-1]) and not _is_blank(values[fields["amount"]-1]):
                 continue
-            raise ValueError(
-                f"명세서 {row[0].row}행을 거래 내역 또는 보조 행으로 구분할 수 없습니다. "
-                "날짜·거래처·적요·금액의 누락 여부를 확인해 주세요."
-            )
+            unclear_rows.add(row[0].row)
+            hold(row[0].row,"적요 또는 금액이 비어 있어 거래 행인지 소계·보조 행인지 구분할 수 없음")
         # Capture the *original* row archetypes before physically deleting rows.
         # Detail and subtotal rows must retain different formatting (yellow subtotal
         # background, borders, fonts, number format), including when row counts change.
@@ -266,18 +307,24 @@ def write_month_end_statement(path, prior_paths, results, new_items, issues, per
 
         # Preserve all original business columns, including free-form notes.
         # Only the optional processed-status column may be newly appended.
-        status_column=find_status_column(ws,header)
+        status_column=find_status_column(ws,header,ignore_rows=set(auxiliary_rows))
         opening=[]
         pending=[]
         business_columns={col for col in fields.values() if col}
         business_columns.add(status_column)
+        stale_columns=_stale_status_columns(ws,header,business_columns)
         subtotal_extra={}
         subtotal_styles={}
+        # ws[row] recomputes max_column over every cell on each call (quadratic on big
+        # statements); the column count is fixed here, so read it once.
+        sheet_columns=ws.max_column
+        def row_cells(idx):
+            return [ws.cell(idx,col) for col in range(1,sheet_columns+1)]
         for idx in range(header+1,last_template_row+1):
-            if idx in auxiliary_rows:
+            if idx in auxiliary_rows or idx in unclear_rows:
                 continue
-            values=[cell.value for cell in ws[idx]]
-            if _is_blank_row(values) or _is_blank_business_row(values,fields):
+            values=[cell.value for cell in row_cells(idx)]
+            if all(_is_blank(v) for v in values):
                 continue
             summary=any(_is_summary_label(values[col-1]) for col in
                         (fields["date"],fields["desc"],fields["name"]) if col)
@@ -285,49 +332,55 @@ def write_month_end_statement(path, prior_paths, results, new_items, issues, per
                 code=values[fields["code"]-1]
                 name=values[fields["name"]-1]
                 if not code or not name:
-                    raise ValueError("거래처 소계 행에 코드 또는 거래처명이 없습니다.")
+                    hold(idx,"거래처 소계 행에 거래처코드 또는 거래처명이 없음")
+                    for entry in pending:
+                        hold(entry[0],"소계 행에 거래처코드·거래처명이 없어 거래처를 확정할 수 없음")
+                    pending=[]
+                    continue
                 subtotal_styles[(str(code),str(name))]=(
-                    [copy(c._style) for c in ws[idx]],copy(ws.row_dimensions[idx])
+                    [copy(c._style) for c in row_cells(idx)],copy(ws.row_dimensions[idx])
                 )
                 for source_row,desc,amount,when,extras in pending:
                     opening.append((str(code),str(name),desc,amount,when,source_row,extras))
                 for col,val in enumerate(values,1):
-                    if col not in business_columns and val is not None:
+                    if col not in business_columns and col not in stale_columns and val is not None:
                         if isinstance(val,str) and val.startswith("="):
-                            raise ValueError("추가 열의 소계 수식을 자동 이동하면 참조가 바뀔 수 있어 중단합니다.")
+                            # Moving a formula would change what it points at: carry it as text.
+                            val=_AsText(val)
+                            notices.append(f"명세서 {idx}행 {get_column_letter(col)}열의 수식은 옮기면 참조가 바뀌므로 텍스트로 옮겼습니다.")
                         subtotal_extra[(str(code),str(name),col)]=val
                 pending=[]
                 continue
             desc=values[fields["desc"]-1]
             amount=values[fields["amount"]-1]
-            if desc is None or amount is None:
-                raise ValueError("원본 명세서 상세 행의 적요 또는 금액이 비어 있습니다.")
+            if _is_blank(desc) or _is_blank(amount):
+                hold(idx,"적요 또는 금액이 비어 있음")
+                continue
             if isinstance(amount,bool):
-                raise ValueError("명세서 상세 금액은 숫자여야 합니다.")
+                hold(idx,"금액이 TRUE/FALSE 값임")
+                continue
             if isinstance(amount,str) and amount.startswith("="):
                 # A literal has no references or stale calculation cache.
                 # Other formulas require review rather than guessed evaluation.
                 literal=parse_literal_amount_formula(amount)
                 if literal is None:
-                    raise ValueError(
-                        f"명세서 {idx}행 금액에 지원하지 않는 수식이 있습니다. "
-                        "원본은 그대로 두고, 복사본에서 확인한 숫자 값으로 바꾼 뒤 다시 실행해 주세요."
-                    )
+                    hold(idx,"금액에 지원하지 않는 수식이 있음")
+                    continue
                 amount=literal
             elif isinstance(amount,str):
                 parsed=parse_amount(amount, allow_zero_marker=False)
                 if parsed.quality==DataQuality.SUSPICIOUS or parsed.value is None:
-                    raise ValueError(
-                        f"명세서 {idx}행 금액 형식을 확정할 수 없습니다: {amount}. "
-                        "검토 후 복사본에서 숫자 값으로 입력해 주세요."
-                    )
+                    hold(idx,f"금액 형식을 확정할 수 없음 ({amount})")
+                    continue
                 amount=parsed.value
             try:
                 amount=Decimal(str(amount))
-            except (ValueError,ArithmeticError) as exc:
-                raise ValueError(f"명세서 {idx}행 금액을 안전하게 읽을 수 없습니다.") from exc
+            except (ValueError,ArithmeticError):
+                hold(idx,f"금액을 안전하게 읽을 수 없음 ({amount!r})")
+                continue
             extras={col:val for col,val in enumerate(values,1)
-                    if col not in business_columns and val is not None}
+                    if col not in business_columns and col not in stale_columns
+                    and val is not None}
             entry=(idx,str(desc),amount,
                    values[fields["date"]-1] if fields["date"] else None,extras)
             if grouped:
@@ -336,15 +389,20 @@ def write_month_end_statement(path, prior_paths, results, new_items, issues, per
                 code=values[fields["code"]-1]
                 name=values[fields["name"]-1]
                 if not code or not name:
-                    raise ValueError(f"명세서 {idx}행의 거래처가 비어 있습니다.")
+                    hold(idx,"거래처코드 또는 거래처명이 비어 있음")
+                    continue
                 opening.append((str(code),str(name),entry[1],entry[2],entry[3],idx,extras))
-        if pending:
-            raise ValueError("거래처 소계가 없는 상세 행이 있어 자동 생성할 수 없습니다.")
+        for entry in pending:
+            hold(entry[0],"이 상세 행 아래에 거래처 소계 행이 없어 거래처를 확정할 수 없음")
+        # Unreadable rows stay where the notes stay: kept as they were, outside the accounting.
+        auxiliary_rows=dict(sorted({**auxiliary_rows,**{idx:"held" for idx in held}}.items()))
+        for idx in sorted(held):
+            notices.append(f"명세서 {idx}행: {held[idx]}. 대사에서 제외하고 원래 모습 그대로 두었습니다.")
 
         # Each retained opening row keeps its own formatting. New RAW rows
         # alone use the existing template's representative detail style.
         opening_styles={
-            id(entry[6]):([copy(c._style) for c in ws[entry[5]]],
+            id(entry[6]):([copy(c._style) for c in row_cells(entry[5])],
                           copy(ws.row_dimensions[entry[5]]))
             for entry in opening
         }
@@ -362,7 +420,7 @@ def write_month_end_statement(path, prior_paths, results, new_items, issues, per
         records,audits,offsets,reviews=(
             plan.records,plan.audits,plan.offsets,plan.reviews
         )
-        auxiliary_cells={idx:[copy(cell) for cell in ws[idx]] for idx in auxiliary_rows}
+        auxiliary_cells={idx:[copy(cell) for cell in row_cells(idx)] for idx in auxiliary_rows}
         auxiliary_dimensions={idx:copy(ws.row_dimensions[idx]) for idx in auxiliary_rows}
         cached=None
         if any(cell.data_type=="f" for cells in auxiliary_cells.values() for cell in cells):
@@ -414,12 +472,17 @@ def write_month_end_statement(path, prior_paths, results, new_items, issues, per
             # The original cell style carries font, border, fill, number format,
             # alignment and protection. Row properties are copied as well.
             for column,style in enumerate(styles,1):
-                ws.cell(row_no,column)._style=copy(style)
+                ws.cell(row_no,column)._style=(
+                    StyleArray() if column in stale_columns else copy(style))
             row_dim=copy(dimension)
             row_dim.index=row_no
             ws.row_dimensions[row_no]=row_dim
             for column,value in values.items():
-                ws.cell(row_no,column).value=value
+                # Statement text from the source must stay text, never a formula.
+                if column in (fields["code"],fields["name"],fields["desc"]) or isinstance(value,_AsText):
+                    set_text(ws.cell(row_no,column),str(value))
+                else:
+                    ws.cell(row_no,column).value=value
             row_no+=1
 
         def finish_subtotal(vendor,start,total):
@@ -436,10 +499,11 @@ def write_month_end_statement(path, prior_paths, results, new_items, issues, per
                     values[column]=value
             write_row(values,*subtotal_styles.get(vendor,subtotal_style))
             write_status(ws,row_no-1,status_column,fields["amount"],"소계",subtotal=True,
-                         subtotal_zero=(total==0))
+                         subtotal_zero=(total==0),note=plan.subtotal_notes.get(vendor))
         vendor=None
         start=None
         total=Decimal(0)
+        record_rows={}
         for rec in records:
             current=(rec.vendor_code,rec.vendor_name)
             if vendor is not None and current!=vendor:
@@ -474,12 +538,25 @@ def write_month_end_statement(path, prior_paths, results, new_items, issues, per
             if source_ref is not None:
                 source_targets.setdefault(source_ref,[]).append(row_no)
             write_row(values,*(original_style or detail_style))
+            record_rows[id(rec)]=row_no-1
             write_status(ws,row_no-1,status_column,fields["amount"],rec.status,
-                         reason=plan.status_reasons.get(id(rec),""))
+                         reason=plan.status_reasons.get(id(rec),""),
+                         text=plan.status_notes.get(id(rec)))
             total+=Decimal(rec.amount)
             vendor=current
         if vendor is not None:
             finish_subtotal(vendor,start,total)
+        # Say which rows each row is offset against ("8행과 대차"). Row numbers are final
+        # here (nothing is inserted afterwards). Plain text: no link, the rows are close.
+        for rec in records:
+            note=plan.link_notes.get(id(rec))
+            if note is None or id(rec) not in record_rows:
+                continue
+            partner_rows=[record_rows[p] for p in note.partners if p in record_rows]
+            if partner_rows:
+                cell=ws.cell(record_rows[id(rec)],status_column)
+                text=link_note_text(note,partner_rows)
+                cell.value=f"{cell.value}\n{text}" if note.append and cell.value else text
         auxiliary_targets={}
         for source_row,kind in auxiliary_rows.items():
             auxiliary_targets[source_row]=row_no
@@ -487,6 +564,8 @@ def write_month_end_statement(path, prior_paths, results, new_items, issues, per
             write_row({},[cell._style for cell in cells],auxiliary_dimensions[source_row])
             target_row=row_no-1
             for cell in cells:
+                if cell.column in stale_columns:
+                    continue
                 target=ws.cell(target_row,cell.column)
                 target.value=cell.value
                 target.comment=copy(cell.comment)
@@ -514,12 +593,25 @@ def write_month_end_statement(path, prior_paths, results, new_items, issues, per
                 else:
                     amount_cell.value=f"=SUM({letter}{header+1}:{letter}{end})"
                 amount_cell.comment=Comment("당월 명세서 전체 합계입니다. 거래처 소계를 중복 합산하지 않습니다.","대사 안내")
+            elif kind=="held":
+                if amount_cell.value is not None:
+                    previous=amount_cell.comment.text+"\n" if amount_cell.comment else ""
+                    amount_cell.comment=Comment(previous+f"이 행은 읽을 수 없어 대사에서 제외하고 그대로 두었습니다: {held[source_row]}","대사 안내")
+                write_status(ws,target_row,status_column,fields["amount"],"확인 필요",
+                             text=f"확인 필요 · 읽지 못해 그대로 둠\n{held[source_row]}")
             elif amount_cell.value is not None:
                 previous=amount_cell.comment.text+"\n" if amount_cell.comment else ""
                 amount_cell.comment=Comment(previous+"전월 원본의 참고 값입니다. 당월 더존 잔액으로 자동 확정한 값이 아니므로 재확인해 주세요.","대사 안내")
-            audits.append(("보조 행 보존","","",
-                           " / ".join(str(cell.value) for cell in cells if cell.value is not None),
-                           "","대사 계산에서 제외하고 하단에 원본 서식으로 보존",template_path.name,source_row))
+            row_text=" / ".join(str(cell.value) for cell in cells if cell.value is not None)
+            if kind=="held":
+                audits.append(("읽지 못한 행 보존","","",row_text,"",
+                               f"{held[source_row]} · 대사 계산에서 제외하고 원본 서식으로 보존",
+                               template_path.name,source_row))
+                if not any(r[7]==source_row and r[6] in ("명세서",template_path.name) for r in reviews):
+                    reviews.append(("입력 데이터 확인","","",row_text,"",held[source_row],"명세서",source_row))
+            else:
+                audits.append(("보조 행 보존","","",row_text,
+                               "","대사 계산에서 제외하고 하단에 원본 서식으로 보존",template_path.name,source_row))
             source_targets[(template_path.name,source_row)]=[target_row]
         for region in auxiliary_merges:
             ws.merge_cells(start_row=auxiliary_targets[region.min_row],
@@ -528,55 +620,22 @@ def write_month_end_statement(path, prior_paths, results, new_items, issues, per
         if row_no != header+required_rows+1:
             raise AssertionError("당월 명세서 행 수와 실제 생성 행 수가 일치하지 않습니다.")
 
-        # Original detail and payment rows remain traceable in this auxiliary tab.
-        offset_sheet=wb.create_sheet("대사내역")
-        offset_sheet.append([
-            "구분","거래처코드","거래처명","원본 적요","발생 금액","발생 일자",
-            "원본파일","원본행","더존 RAW 적요","더존 기표일자",
-            "더존 차변","상계 확정 여부","더존 RAW 행",
-        ])
-        for row in offsets:
-            offset_sheet.append(row)
-        offset_sheet.freeze_panes="A2"
-        for column,width in {"A":24,"B":17,"C":26,"D":37,"E":18,"F":18,
-                             "G":35,"H":12,"I":37,"J":18,"K":20,"L":20,"M":15}.items():
-            offset_sheet.column_dimensions[column].width=width
-        for row in offset_sheet.iter_rows(min_row=2):
-            for idx in (4,10,11):
-                row[idx].number_format="#,##0;[Red](#,##0);-"
-
-        # Status is the sole optional extra column; detailed reasons stay removable.
-        summary=wb.create_sheet("검토필요")
-        summary.append(["검토 상태","거래처코드","거래처명","적요·원본값","금액","사유","원본파일","원본행"])
-        summary["J1"]="MONTH_END_DRAFT_REVIEW"
-        for record in reviews:
-            summary.append(record)
-        summary.freeze_panes="A2"
-        changes=wb.create_sheet("변경내역")
-        changes.append(["구분","거래처코드","거래처명","명세 내용","금액","근거","원본파일","원본행"])
-        for record in audits:
-            changes.append(record)
-        changes.freeze_panes="A2"
-        changes["J1"]="※ 검토용 초안: 발생·지급은 모두 보존하며 대사 일치는 실제 상계 확정과 다릅니다."
-        changes["J2"]="대사내역·검토필요·변경내역은 검토 후 삭제할 수 있습니다. 검토 보류건 확정 전에는 다음 달 대사에 사용하지 마세요."
-        changes["J3"]=f"검토 필요 {len(reviews)}건 · RAW 전표 {plan.raw_count}건 · 일치 후보 {len(offsets)}건"
-        for extra in (summary,changes):
-            extra.column_dimensions["A"].width=23
-            extra.column_dimensions["B"].width=16
-            extra.column_dimensions["C"].width=25
-            extra.column_dimensions["D"].width=36
-            extra.column_dimensions["E"].width=18
-            extra.column_dimensions["F"].width=65
-            extra.column_dimensions["G"].width=32
-            extra.column_dimensions["H"].width=12
-        changes.column_dimensions["J"].width=75
+        # Two removable companion sheets: what to check, and how every row was handled.
+        referenced=_formula_texts(wb)
+        for old in [sheet for sheet in wb.worksheets if sheet is not ws and is_generated_companion(sheet)]:
+            # Last month's own companion sheets (copied along with the template) are not carried forward,
+            # unless something in the workbook still points at them.
+            if not any(f"{old.title}!" in text or f"'{old.title}'!" in text for text in referenced):
+                wb.remove(old)
+        summary=write_review_sheet(wb,reviews,ws.title)
+        changes=write_detail_sheet(wb,audits,offsets,len(reviews),plan.raw_count,template_path.name)
 
         def link_source_rows(sheet):
-            sheet["H1"].comment=Comment(
+            sheet.cell(HEADER_ROW,8).comment=Comment(
                 "행 번호는 원본 파일 기준입니다. 클릭하면 생성된 당월 명세서의 해당 거래 행으로 이동합니다.",
                 "대사 안내"
             )
-            for row in sheet.iter_rows(min_row=2,max_col=8):
+            for row in sheet.iter_rows(min_row=HEADER_ROW+1,max_col=8):
                 source=row[6].value
                 if source=="명세서":
                     source=template_path.name
@@ -593,13 +652,29 @@ def write_month_end_statement(path, prior_paths, results, new_items, issues, per
                 font.underline="single"
                 cell.font=font
 
-        for extra in (offset_sheet,summary,changes):
+        for extra in (summary,changes):
             link_source_rows(extra)
+        for generated in (summary,changes):
+            force_text_formulas(generated)
+
+        def locate(source,row):
+            targets=source_targets.get((template_path.name if source=="명세서" else source,row),[])
+            return targets[0] if len(targets)==1 else None
+        # Both are conveniences: if either fails, the statement is still written as before.
+        try:
+            add_presence_column(changes,ws,locate,fields["desc"],fields["amount"],status_column,offsets,template_path.name)
+        except Exception:
+            notices.append("대사상세의 '확인 상태' 열을 만들지 못했습니다. 당월 명세서와 나머지 내용은 정상입니다.")
+        try:
+            _put_first(wb,ws,notices)
+        except Exception:
+            notices.append(f"당월 명세서 시트를 맨 앞으로 옮기지 못했습니다. 당월 명세서는 '{ws.title}' 시트입니다.")
 
         # Let Excel recalculate all copied per-vendor subtotal formulas on open.
         from openpyxl.workbook.properties import CalcProperties
         wb.calculation=CalcProperties(calcMode="auto",fullCalcOnLoad=True,forceFullCalc=True)
         wb.active=wb.worksheets.index(ws)
         wb.save(out)
+        return notices
     finally:
         wb.close()

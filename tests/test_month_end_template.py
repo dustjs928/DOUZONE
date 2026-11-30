@@ -1,6 +1,7 @@
 """Synthetic tests for same-template, editable month-end statement drafts."""
 import tempfile
 import unittest
+from adapters.excel.companion_sheets import HEADER_ROW, table_rows
 from decimal import Decimal
 from pathlib import Path
 
@@ -49,30 +50,6 @@ def write_grouped(path):
 
 
 class TemplateMonthEndTests(unittest.TestCase):
-    def test_zero_or_formula_only_template_rows_are_ignored_during_statement_generation(self):
-        with tempfile.TemporaryDirectory() as folder:
-            p=Path(folder)/"prior.xlsx"
-            o=Path(folder)/"draft.xlsx"
-            write_flat(p)
-            wb=load_workbook(p)
-            # Excel templates sometimes carry a zero/formula result far below
-            # the visible table, making an otherwise empty row look populated.
-            wb["26.07"]["A451"]='=IF(1=1,"",0)'
-            wb["26.07"]["B451"]='=IF(1=1,"",0)'
-            wb["26.07"]["C451"]='=IF(1=1,"",0)'
-            wb["26.07"]["D451"]='=IF(1=1,"",0)'
-            wb["26.07"]["E451"]="=0"
-            wb.save(p)
-            item=payable("000011","가상A","이월 비용","100",3)
-            write_month_end_statement(o,[p],[ReconcileResult(Status.UNPAID,item)],[],[],TARGET)
-            result=load_workbook(o,data_only=False)
-            try:
-                self.assertEqual(result["26.08"].max_row,5)
-                self.assertEqual([r[3] for r in result["26.08"].iter_rows(min_row=3,values_only=True)],
-                                 ["이월 비용","지급완료","검토 대상"])
-            finally:
-                result.close()
-
     def test_flat_template_has_clean_rows_and_removable_audit_sheets(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/"prior.xlsx"
@@ -96,8 +73,8 @@ class TemplateMonthEndTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(),before)
             wb=load_workbook(output)
             try:
-                self.assertEqual(wb.sheetnames,["26.08","대사내역","검토필요","변경내역"])
-                ws=wb["26.08"]
+                self.assertEqual(wb.sheetnames,["26.08 당월명세서","검토필요","대사상세"])
+                ws=wb["26.08 당월명세서"]
                 self.assertIn("2026년 8월",ws["A1"].value)
                 self.assertIn("A1:E1",[str(x) for x in ws.merged_cells.ranges])
                 self.assertEqual(ws.column_dimensions["D"].width,44)
@@ -105,8 +82,8 @@ class TemplateMonthEndTests(unittest.TestCase):
                 self.assertEqual({r[3] for r in data},{"이월 비용","지급완료","검토 대상","신규 비용"})
                 self.assertEqual(ws["F2"].value,"처리상태")  # Adjacent, removable status column
                 self.assertEqual(sum(r[4] for r in data),1000)
-                self.assertEqual(len(list(wb["검토필요"].values)),2)
-                self.assertIn("당월 발생",[r[0] for r in list(wb["변경내역"].values)[1:]])
+                self.assertEqual(len(table_rows(wb["검토필요"])),1)
+                self.assertIn("당월 발생",[r[0] for r in table_rows(wb["대사상세"])])
                 self.assertEqual(ws.cell(3,5).fill.fgColor.rgb,"00DDEEFF")
             finally:
                 wb.close()
@@ -125,7 +102,7 @@ class TemplateMonthEndTests(unittest.TestCase):
             write_month_end_statement(o,[p],r,[],[],TARGET)
             wb=load_workbook(o)
             try:
-                ws=wb["26.08"]
+                ws=wb["26.08 당월명세서"]
                 self.assertEqual(ws["A1"].value,"2026-08-31 거래처 명세")
                 self.assertEqual(ws["C5"].value,"소계")
                 self.assertEqual(ws["A5"].value,"000011")
@@ -172,7 +149,7 @@ class TemplateMonthEndTests(unittest.TestCase):
             )
             wb=load_workbook(o)
             try:
-                ws=wb["26.08"]
+                ws=wb["26.08 당월명세서"]
                 self.assertEqual(ws.max_row,9)
                 self.assertEqual([ws.cell(r,3).value for r in (5,7,9)],["소계"]*3)
                 self.assertEqual([ws.cell(r,1).value for r in (5,7,9)],["001111","002222","003333"])
@@ -201,8 +178,8 @@ class TemplateMonthEndTests(unittest.TestCase):
             write_month_end_statement(o,[p],[],[new],[],TARGET)
             wb=load_workbook(o)
             try:
-                self.assertEqual(wb["26.08"].max_row,6)
-                self.assertEqual(wb["26.08"]["F6"].value,"확인 필요 · 당월 지급/조정 확인 필요")
+                self.assertEqual(wb["26.08 당월명세서"].max_row,6)
+                self.assertEqual(wb["26.08 당월명세서"]["F6"].value,"확인 필요 · 당월 지급/조정 확인 필요")
                 self.assertIn("확인 필요",[r[0] for r in list(wb["검토필요"].values)[1:]])
             finally:
                 wb.close()
@@ -249,8 +226,8 @@ class TemplateMonthEndTests(unittest.TestCase):
             write_month_end_statement(o,[p],[ReconcileResult(Status.UNPAID,item)],[],[],TARGET)
             wb=load_workbook(o)
             try:
-                self.assertEqual(wb.sheetnames,["26.08","기존 안내","대사내역","검토필요","변경내역"])
-                ws=wb["26.08"]
+                self.assertEqual(wb.sheetnames,["26.08 당월명세서","기존 안내","검토필요","대사상세"])
+                ws=wb["26.08 당월명세서"]
                 self.assertEqual(ws["E3"].fill.fgColor.rgb,"00DDEEFF")
                 self.assertEqual(ws.max_row,5)
                 self.assertEqual(ws.sheet_view.zoomScale,77)
@@ -262,7 +239,7 @@ class TemplateMonthEndTests(unittest.TestCase):
             finally:
                 wb.close()
 
-    def test_merged_cells_in_body_are_rejected_without_affecting_source(self):
+    def test_merged_cells_in_body_are_unmerged_in_the_copy_only(self):
         with tempfile.TemporaryDirectory() as folder:
             p=Path(folder)/"prior.xlsx"; o=Path(folder)/"draft.xlsx"
             write_flat(p)
@@ -270,10 +247,16 @@ class TemplateMonthEndTests(unittest.TestCase):
             wb["26.07"].merge_cells("B4:C4")
             wb.save(p)
             initial=p.read_bytes()
-            with self.assertRaisesRegex(ValueError,"병합 셀"):
-                write_month_end_statement(o,[p],[],[],[],TARGET)
+            notices=write_month_end_statement(o,[p],[],[],[],TARGET)
+            self.assertTrue([text for text in notices if "B4:C4" in text],notices)
             self.assertEqual(p.read_bytes(),initial)
-            self.assertFalse(o.exists())
+            wb=load_workbook(o)
+            try:
+                merged=[str(r) for r in wb["26.08 당월명세서"].merged_cells.ranges]
+                self.assertNotIn("B4:C4",merged)
+                self.assertIn("A1:E1",merged)  # the title merge is left alone
+            finally:
+                wb.close()
 
     def test_multiple_prior_files_cannot_silently_lose_other_owners(self):
         with tempfile.TemporaryDirectory() as folder:

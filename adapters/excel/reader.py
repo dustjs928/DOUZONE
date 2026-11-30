@@ -1,9 +1,11 @@
 from __future__ import annotations
+from adapters.excel.companion_sheets import REVIEW_MARKER, review_data_rows
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
 import re
 import struct
+import zipfile
 from itertools import islice
 
 try:
@@ -15,6 +17,7 @@ except ImportError:
 
 from openpyxl import load_workbook as _openpyxl_load_workbook
 from openpyxl.utils import get_column_letter
+from openpyxl.utils.exceptions import InvalidFileException
 
 from domain.models import DataQuality, JournalLine, PayableItem, SourceRef
 from domain.normalization import normalize_code, parse_amount, parse_literal_amount_formula
@@ -59,8 +62,8 @@ class _XlsSheet:
     def cell(self, row, column):
         return _XlsCell(self._book,self._sheet,row-1,column-1)
 
-    def iter_rows(self, min_row=1, values_only=False):
-        for rowx in range(max(min_row-1,0),self.max_row):
+    def iter_rows(self, min_row=1, max_row=None, values_only=False):
+        for rowx in range(max(min_row-1,0),min(self.max_row,max_row) if max_row else self.max_row):
             cells=tuple(self.cell(rowx+1,colx+1) for colx in range(self.max_column))
             if values_only:
                 yield tuple(cell.value for cell in cells)
@@ -77,6 +80,9 @@ class _XlsWorkbook:
         self._book.release_resources()
 
 
+_XLS_RESAVE_HINT="Excel에서 열어 .xlsx로 다시 저장한 뒤 선택해 주세요."
+
+
 def _xls_contains_formula(path):
     if xlrd is None or compdoc is None:
         raise ValueError(
@@ -91,17 +97,17 @@ def _xls_contains_formula(path):
         else:
             stream=raw
     except Exception as exc:
-        raise ValueError(f"구형 .xls 파일 구조를 읽을 수 없습니다: {exc}") from exc
+        raise ValueError(f"구형 .xls 파일 구조를 읽을 수 없습니다: {exc}. {_XLS_RESAVE_HINT}") from exc
 
     if not stream:
-        raise ValueError("구형 .xls 파일에서 Workbook 스트림을 찾지 못했습니다.")
+        raise ValueError(f"구형 .xls 파일에서 Workbook 스트림을 찾지 못했습니다. {_XLS_RESAVE_HINT}")
 
     pos=0
     while pos+4 <= len(stream):
         opcode,length=struct.unpack("<HH",stream[pos:pos+4])
         end=pos+4+length
         if end>len(stream):
-            raise ValueError("구형 .xls 파일의 BIFF 레코드가 손상되어 안전하게 읽을 수 없습니다.")
+            raise ValueError(f"구형 .xls 파일의 BIFF 레코드가 손상되어 안전하게 읽을 수 없습니다. {_XLS_RESAVE_HINT}")
         if opcode==0x0006:  # BIFF FORMULA record
             return True
         pos=end
@@ -125,9 +131,24 @@ def _load_workbook(path, **kwargs):
         try:
             book=xlrd.open_workbook(str(path),formatting_info=True,on_demand=False)
         except Exception as exc:
-            raise ValueError(f"구형 .xls 파일을 읽을 수 없습니다: {exc}") from exc
+            raise ValueError(
+                f"구형 .xls 파일을 읽을 수 없습니다 ({path.name}): {exc}. "
+                f"파일이 손상됐을 수 있습니다. {_XLS_RESAVE_HINT}"
+            ) from exc
         return _XlsWorkbook(book)
-    return _openpyxl_load_workbook(path,**kwargs)
+    try:
+        return _openpyxl_load_workbook(path,**kwargs)
+    except InvalidFileException as exc:
+        raise ValueError(
+            f"지원하지 않는 파일 형식입니다 ({path.suffix or '확장자 없음'}). "
+            "Excel에서 '다른 이름으로 저장 → Excel 통합 문서(.xlsx)'로 저장한 뒤 선택해 주세요. "
+            "읽을 수 있는 형식: .xlsx · .xlsm · .xls"
+        ) from exc
+    except zipfile.BadZipFile as exc:
+        raise ValueError(
+            f"엑셀 파일로 읽을 수 없습니다 ({path.name}). 엑셀 파일이 아니거나 손상됐거나 암호가 걸려 있을 수 있습니다. "
+            "Excel에서 열어 확인한 뒤 암호를 해제하고 .xlsx로 다시 저장해 주세요."
+        ) from exc
 
 
 @dataclass(frozen=True)
@@ -139,6 +160,7 @@ class InputIssue:
     raw_value: object
     reason: str
     vendor_code: str = ""
+    row_text: str = ""   # what the whole source row holds, so a reader can tell which row this is
 
 
 @dataclass
@@ -171,6 +193,11 @@ def _header(v): return "".join(_text(v).lower().split())
 def _date(v):
     if isinstance(v, (datetime, date)): return v.strftime("%Y-%m-%d")
     return _text(v)
+def _is_blank(v):
+    """None, or text with only spaces: Excel leaves such stray cells behind often."""
+    return v is None or (isinstance(v,str) and not v.strip())
+
+
 def _is_summary_label(v):
     return _header(v) in {"소계","합계","총계","전체합계"}
 
@@ -184,22 +211,57 @@ def _statement_auxiliary_kind(values, columns):
         ("vendor_code","vendor_name","date","description","amount"))
     if code and name:
         return None
-    labels={_header(v) for v in (code,name,when,desc) if v is not None}
+    labels={_header(v) for v in (code,name,when,desc) if not _is_blank(v)}
     if labels & {"합계","총계","전체합계","총합계"}:
         return "total"
-    if when not in (None,""):
+    if not _is_blank(when):
         return None
     references={"더존","더존합계","더존원장","더존잔액","원장","원장합계",
                 "원장잔액","원장대조","대조금액","차이","차액","비고","메모",
                 "참고","검증","검증금액","확인"}
     if labels & references or any(
         re.match(r"^(비고|메모|참고|검증)(?:\s|[:：])",_text(v))
-        for v in (code,name,desc) if v is not None
+        for v in (code,name,desc) if not _is_blank(v)
     ):
         return "reference"
-    if not code and not name and amount in (None,"") and any(v is not None for v in values):
+    if not code and not name and _is_blank(amount) and any(not _is_blank(v) for v in values):
         return "note"
     return None
+
+
+def _statement_row_kinds(rows, columns):
+    """Kind of each statement row ({row number: kind}), aware of where the table ends.
+
+    The last grand-total row ("합 계") is the end of the statement. Below it Excel
+    often leaves stray cells (a space, a number, a word). Such rows are not
+    transactions, so they are kept as plain notes instead of being read as
+    detail rows. A row below the total that still looks like a real transaction
+    (description and amount, or vendor code and name) is NOT hidden: it stays a
+    normal row so a missing subtotal is reported rather than silently ignored.
+    `rows` is a list of (row number, values).
+    """
+    kinds={}
+    for number,values in rows:
+        kind=_statement_auxiliary_kind(values,columns)
+        if kind:
+            kinds[number]=kind
+    totals=[number for number,kind in kinds.items() if kind=="total"]
+    if not totals:
+        return kinds
+    end=max(totals)
+    def at(values,key):
+        column=columns.get(key)
+        return values[column-1] if column else None
+    for number,values in rows:
+        if number<=end or number in kinds or all(_is_blank(v) for v in values):
+            continue
+        looks_like_transaction=(
+            (not _is_blank(at(values,"description")) and not _is_blank(at(values,"amount")))
+            or (not _is_blank(at(values,"vendor_code")) and not _is_blank(at(values,"vendor_name")))
+        )
+        if not looks_like_transaction:
+            kinds[number]="note"
+    return kinds
 
 
 # Conservative aliases observed in common Douzone/iCUBE-style journal exports.
@@ -432,6 +494,68 @@ def classify_excel_input(path: str|Path) -> str:
     return "unknown"
 
 
+_PRIOR_GROUP_LABELS=("거래처코드","거래처명","적요","금액")
+
+
+def explain_unrecognized(path: str|Path) -> str:
+    """Why a file was not recognised: the closest header row and the statement columns it lacks."""
+    groups=[("거래처코드","거래처 코드","코드"),("거래처명","거래처","업체명"),("적요","내역","내용"),("금액","미지급금","잔액")]
+    best=None
+    try:
+        wb=_load_workbook(path,read_only=True,data_only=False)
+    except Exception as exc:
+        return f"파일을 열지 못함 ({exc})"
+    try:
+        for ws in wb.worksheets:
+            limit=min(ws.max_row,30) if ws.max_row is not None else 30
+            for r,row in enumerate(islice(ws.iter_rows(min_row=1,values_only=True),limit),start=1):
+                vals=[_header(v) for v in row]
+                hit=[any(_header(n) in vals for n in g) for g in groups]
+                if best is None or sum(hit)>sum(best[2]):
+                    best=(ws.title,r,hit,[_text(v).strip() for v in row if not _is_blank(v)])
+    finally:
+        wb.close()
+    if best is None or not any(best[2]):
+        return "명세서 머리글(거래처코드·거래처명·적요·금액)이 있는 행을 위 30행 안에서 찾지 못함"
+    sheet,row,hit,found=best
+    missing=[label for label,ok in zip(_PRIOR_GROUP_LABELS,hit) if not ok]
+    shown=", ".join(found[:8])+(" …" if len(found)>8 else "")
+    return (f"'{sheet}' 시트 {row}행 머리글에 {'·'.join(missing)} 열이 없음 "
+            f"(찾은 머리글: {shown})")
+
+
+def _attach_row_text(path, out):
+    """Fill InputIssue.row_text from the source rows. Best effort: never breaks the read."""
+    if not out.issues:
+        return
+    wanted={}
+    for issue in out.issues:
+        wanted.setdefault(issue.sheet,set()).add(issue.row)
+    texts={}
+    try:
+        wb=_load_workbook(path,read_only=True,data_only=False)
+        try:
+            for ws in wb.worksheets:
+                rows=wanted.get(ws.title)
+                if not rows:
+                    continue
+                last=max(rows)
+                for idx,values in enumerate(ws.iter_rows(max_row=last,values_only=True),start=1):
+                    if idx in rows:
+                        cells=[]
+                        for value in values:
+                            if value is None or str(value).strip()=="":
+                                continue
+                            cells.append(value.strftime("%Y-%m-%d") if hasattr(value,"strftime") else str(value).strip())
+                        text=" / ".join(cells)
+                        texts[(ws.title,idx)]=text if len(text)<=120 else text[:117]+"…"
+        finally:
+            wb.close()
+    except Exception:
+        return
+    out.issues=[replace(i,row_text=texts.get((i.sheet,i.row),"")) for i in out.issues]
+
+
 def read_douzone(path: str|Path, account_codes:set[str]|None=None, period: AccountingPeriod|None=None) -> ReadResult:
     wanted={normalize_code(x) for x in (account_codes or set()) if x}
     if not wanted:
@@ -452,6 +576,7 @@ def read_douzone(path: str|Path, account_codes:set[str]|None=None, period: Accou
                 continue
             out.recognized_sheets.append(ws.title)
             cols=_douzone_columns(vals)
+            balance_col=_first(vals,"잔액")
             needed=["vendor_code","vendor_name","description","debit","credit","account_code"]
             if period: needed.append("date")
             missing=[x for x in needed if not cols[x]]
@@ -467,16 +592,20 @@ def read_douzone(path: str|Path, account_codes:set[str]|None=None, period: Accou
                 ac=_code_from_cell(account_cell)
                 if ac not in wanted:
                     continue
+                # A problem row that still names its vendor only concerns that vendor; a row whose
+                # vendor cannot be read stays unscoped (it could belong to anyone).
+                vendor_cell=row[cols["vendor_code"]-1]
+                row_vendor_code="" if _is_formula(vendor_cell) else _code_from_cell(vendor_cell)
                 an=_text(row[cols["account_name"]-1].value) if cols["account_name"] else ""
 
                 date_cell=row[cols["date"]-1] if cols["date"] else None
                 raw_date=date_cell.value if date_cell else None
                 if date_cell is not None and _is_formula(date_cell):
-                    out.issues.append(InputIssue("더존",ws.title,r,"기표일자",raw_date,"수식 날짜는 대상월을 확정할 수 없어 자동 처리하지 않음")); continue
+                    out.issues.append(InputIssue("더존",ws.title,r,"기표일자",raw_date,"수식 날짜는 대상월을 확정할 수 없어 자동 처리하지 않음",row_vendor_code)); continue
                 if period:
                     parsed_date=parse_date(raw_date)
                     if parsed_date is None:
-                        out.issues.append(InputIssue("더존",ws.title,r,"기표일자",raw_date,"날짜를 해석할 수 없어 대상월 필터에서 제외")); continue
+                        out.issues.append(InputIssue("더존",ws.title,r,"기표일자",raw_date,"날짜를 해석할 수 없어 대상월 필터에서 제외",row_vendor_code)); continue
                     if not period.contains(parsed_date): continue
 
                 formula_field=None
@@ -487,35 +616,42 @@ def read_douzone(path: str|Path, account_codes:set[str]|None=None, period: Accou
                         formula_field=(field,cell.value); break
                 if formula_field:
                     out.issues.append(InputIssue("더존",ws.title,r,formula_field[0],formula_field[1],
-                        "수식 셀은 계산값의 최신성을 보장할 수 없어 자동 처리하지 않음")); continue
+                        "수식 셀은 계산값의 최신성을 보장할 수 없어 자동 처리하지 않음",row_vendor_code)); continue
 
                 d=parse_amount(row[cols["debit"]-1].value); cr=parse_amount(row[cols["credit"]-1].value)
                 suspicious=False
                 for field,x in (("차변",d),("대변",cr)):
                     if x.quality==DataQuality.SUSPICIOUS:
-                        out.issues.append(InputIssue("더존",ws.title,r,field,x.raw,x.reason)); suspicious=True
+                        out.issues.append(InputIssue("더존",ws.title,r,field,x.raw,x.reason,row_vendor_code)); suspicious=True
                 if suspicious: continue
 
                 debit=d.value or 0; credit=cr.value or 0
                 if debit==0 and credit==0: continue
                 if debit != 0 and credit != 0:
                     out.issues.append(InputIssue("더존",ws.title,r,"차변/대변",
-                        f"{debit}/{credit}","한 행에 차변과 대변이 동시에 있어 자동 처리하지 않음")); continue
+                        f"{debit}/{credit}","한 행에 차변과 대변이 동시에 있어 자동 처리하지 않음",row_vendor_code)); continue
 
-                code=_code_from_cell(row[cols["vendor_code"]-1])
+                code=row_vendor_code
                 vendor_name=_text(row[cols["vendor_name"]-1].value)
                 desc=_text(row[cols["description"]-1].value)
                 row_invalid=False
                 if not code:
                     out.issues.append(InputIssue("더존",ws.title,r,"거래처코드","", "거래처코드 없음")); row_invalid=True
                 if not vendor_name:
-                    out.issues.append(InputIssue("더존",ws.title,r,"거래처명","", "거래처명 없음")); row_invalid=True
+                    out.issues.append(InputIssue("더존",ws.title,r,"거래처명","", "거래처명 없음",row_vendor_code)); row_invalid=True
                 if not desc:
-                    out.issues.append(InputIssue("더존",ws.title,r,"적요","", "적요 없음")); row_invalid=True
+                    out.issues.append(InputIssue("더존",ws.title,r,"적요","", "적요 없음",row_vendor_code)); row_invalid=True
                 if row_invalid: continue
 
+                ledger_balance=None
+                if balance_col:
+                    cell=row[balance_col-1]
+                    parsed=parse_amount(cell.value, allow_zero_marker=False)
+                    if (not _is_formula(cell) and cell.value not in (None,"")
+                            and parsed.quality!=DataQuality.SUSPICIOUS):
+                        ledger_balance=parsed.value
                 line=JournalLine(code,vendor_name,ac,an,desc,debit,credit,
-                                 _date(raw_date) if cols["date"] else "",r)
+                                 _date(raw_date) if cols["date"] else "",r,ledger_balance)
                 if debit<0 or credit<0:
                     out.review_journal_items.append(line)
                 else:
@@ -523,7 +659,11 @@ def read_douzone(path: str|Path, account_codes:set[str]|None=None, period: Accou
     finally:
         wb.close()
     if not out.items and not out.review_journal_items and not out.issues:
-        raise ValueError("더존 파일에서 대상 미지급금 전표를 찾지 못했습니다.")
+        raise ValueError(
+            "더존 파일에서 대상 미지급금 전표를 찾지 못했습니다 "
+            f"(입력한 계정코드: {', '.join(sorted(wanted))}). 계정코드와 회계월을 확인해주세요."
+        )
+    _attach_row_text(path,out)
     return out
 
 
@@ -534,9 +674,8 @@ def read_prior(path: str|Path, owner: str = "", period: AccountingPeriod|None=No
     try:
         # Generated month-end drafts containing unresolved reviews must not be
         # silently treated as approved opening balances in the next month.
-        pending=next((ws for ws in wb.worksheets if ws.title=="검토필요"),None)
-        if (pending is not None and pending.cell(1,10).value=="MONTH_END_DRAFT_REVIEW"
-                and pending.max_row>1):
+        # Found by its marker, not its name: a renamed or '검토필요1' review sheet still counts.
+        if any(ws.cell(1,10).value==REVIEW_MARKER and review_data_rows(ws)>0 for ws in wb.worksheets):
             raise ValueError(
                 "자동 생성된 명세서에 검토필요 항목이 남아 있습니다. "
                 "본문을 확인·수정한 뒤 검토필요 시트를 삭제하고 다음 달 대사를 진행해주세요."
@@ -573,8 +712,13 @@ def read_prior(path: str|Path, owner: str = "", period: AccountingPeriod|None=No
                     out.issues.append(InputIssue("명세서",ws.title,rec["row"],"거래처",rec["description"],reason))
                 pending=[]
 
+            row_kinds=_statement_row_kinds(
+                [(number,list(values)) for number,values in
+                 enumerate(ws.iter_rows(min_row=hr+1,values_only=True),start=hr+1)],
+                cols,
+            )
             for r,row in enumerate(ws.iter_rows(min_row=hr+1,values_only=False),start=hr+1):
-                if _statement_auxiliary_kind([cell.value for cell in row],cols):
+                if row_kinds.get(r) or all(_is_blank(cell.value) for cell in row):
                     continue
                 code_cell=row[cols["vendor_code"]-1]
                 name_cell=row[cols["vendor_name"]-1]
@@ -618,7 +762,9 @@ def read_prior(path: str|Path, owner: str = "", period: AccountingPeriod|None=No
                         flush_pending_as_issues("그룹 중간에 수식 셀이 있어 거래처를 안전하게 확정할 수 없음")
                     out.issues.append(InputIssue("명세서",ws.title,r,"수식",amount_cell.value,
                         "수식 셀은 계산값의 최신성을 보장할 수 없어 자동 대사하지 않음"))
-                    if code and vendor_name and summary_label:
+                    if summary_label:
+                        # A subtotal-looking row ends its group even when it cannot be trusted:
+                        # the next vendor's rows must not inherit this group's problem.
                         group_tainted=False
                     continue
 
@@ -641,14 +787,17 @@ def read_prior(path: str|Path, owner: str = "", period: AccountingPeriod|None=No
                     if pending:
                         flush_pending_as_issues("그룹 중간에 확인이 필요한 금액 형식이 있어 거래처를 확정할 수 없음")
                     out.issues.append(InputIssue("명세서",ws.title,r,"금액",a.raw,a.reason))
-                    if code and vendor_name and summary_label:
+                    if summary_label:
                         group_tainted=False
                     continue
 
-                # Legacy presentation subtotal: vendor-name column itself contains only '소계'.
-                if not code and not desc and _is_summary_label(vendor_name):
+                # A subtotal-looking row without vendor code/name (or the legacy form whose vendor-name
+                # column only says '소계'): its details cannot be attributed, but it still ends the
+                # group, so the next vendor's rows stand on their own.
+                if summary_label and not (code and vendor_name):
                     if pending:
                         flush_pending_as_issues("소계 행에 거래처코드/거래처명이 없어 상세 행의 거래처를 확정할 수 없음")
+                    group_tainted=False
                     continue
 
                 # Group subtotal row: vendor code/name + '소계' and exact sum of preceding details.
@@ -782,5 +931,6 @@ def read_prior(path: str|Path, owner: str = "", period: AccountingPeriod|None=No
     if not out.items and not out.review_items and not out.issues and verified_zero_groups==0:
         target=f" {period.label}" if period else ""
         raise ValueError(f"명세서에서{target} 대사할 항목을 찾지 못했습니다.")
+    _attach_row_text(path,out)
     return out
 
