@@ -7,8 +7,11 @@ from typing import NamedTuple
 from decimal import Decimal
 
 from domain.models import Status
+from domain.balance_check import build_balance_checks
+from domain.offset_hints import (
+    LinkNote, VendorNote, differs_only_by_month, month_groups, month_token, offset_sets)
 from domain.normalization import normalize_code, normalize_text
-from domain.reconciliation import journal_correction_reviews
+from domain.reconciliation import journal_correction_reviews, correction_scope
 
 
 class StatementRow(NamedTuple):
@@ -36,6 +39,11 @@ class MonthEndPlan:
     raw_count: int
     status_reasons: dict = field(default_factory=dict)
     record_sources: dict = field(default_factory=dict)
+    balances: list = field(default_factory=list)
+    # Display-only explanations. Keys: id(StatementRow) / (vendor code, name).
+    status_notes: dict = field(default_factory=dict)
+    subtotal_notes: dict = field(default_factory=dict)
+    link_notes: dict = field(default_factory=dict)
 
 
 def _status_for_opening(result):
@@ -58,6 +66,43 @@ def _status_for_opening(result):
 def _amount(value):
     value=Decimal(value)
     return int(value) if value==value.to_integral_value() else float(value)
+
+
+_EXPECTED={
+    "거래처코드":"거래처코드가 적혀 있어야 함",
+    "거래처명":"거래처명이 적혀 있어야 함",
+    "적요":"적요(거래 내용)가 적혀 있어야 함",
+    "금액":"숫자 금액이어야 함",
+    "소계":"상세 행 합계와 같은 숫자여야 함",
+    "수식":"계산식이 아닌 숫자 값이어야 함",
+    "기표일자":"읽을 수 있는 날짜여야 함",
+    "계정코드":"계정코드가 값으로 적혀 있어야 함",
+    "차변/대변":"차변·대변 중 숫자 금액이 있어야 함",
+}
+
+
+def issue_detail(issue):
+    """Where it is, what was expected, what is there instead, and what it holds back."""
+    actual=str(issue.raw_value).strip()
+    actual=repr(actual) if actual else "비어 있음"
+    expected=_EXPECTED.get(issue.field)
+    scope=(f"거래처 {issue.vendor_code}만 자동 반영·검산 보류" if issue.vendor_code
+           else "거래처를 특정할 수 없어 모든 거래처 검산 보류")
+    compare=f"기대: {expected} / 실제: {actual} · " if expected else f"원본값 {actual} · "
+    return (f"{issue.source} {issue.sheet} {issue.row}행의 '{issue.field}' · "
+            f"{compare}{issue.reason} → {scope}")
+
+
+def hold_cause(code, issues):
+    """Words for why a vendor's balance check is on hold (empty when it is not)."""
+    own=[i for i in issues if i.vendor_code and normalize_code(i.vendor_code)==code]
+    unknown=[i for i in issues if not i.vendor_code]
+    parts=[]
+    if own:
+        parts.append(f"이 거래처의 입력 오류 {len(own)}건 (예: {own[0].source} {own[0].row}행 {own[0].field})")
+    if unknown:
+        parts.append(f"거래처 불명 입력 오류 {len(unknown)}건 (예: {unknown[0].source} {unknown[0].row}행 {unknown[0].field})")
+    return " · ".join(parts)
 
 
 def build_month_end_plan(opening, results, new_items, issues, source_name, source_sheet,
@@ -87,8 +132,8 @@ def build_month_end_plan(opening, results, new_items, issues, source_name, sourc
     correction_lines=journal_items or ([r.journal for r in results if r.journal is not None]
                                       +[item.journal for item in new_items]+list(standalone_debits))
     correction_reviews=journal_correction_reviews(correction_lines)
-    correction_vendors={normalize_code(line.vendor_code) for line in correction_lines
-                        if id(line) in correction_reviews}
+    scoped_raw,scoped_prior=correction_scope(correction_lines,
+        [(row[0],row[2],row[3]) for row in opening])
     correction_status=Status.CORRECTION_SUSPECT.value
     raw_codes={normalize_code(line.vendor_code) for line in journal_items}
     raw_name_codes={}
@@ -97,8 +142,10 @@ def build_month_end_plan(opening, results, new_items, issues, source_name, sourc
             normalize_code(line.vendor_code)
         )
     vendor_order={}
+    opening_records={}
+    journal_records={}
     opening_vendor_by_code={}
-    for code,name,desc,amount,when,source_row,extras in opening:
+    for opening_index,(code,name,desc,amount,when,source_row,extras) in enumerate(opening):
         vendor=(code,name)
         normalized=normalize_code(code)
         previous=opening_vendor_by_code.setdefault(normalized,vendor)
@@ -113,15 +160,15 @@ def build_month_end_plan(opening, results, new_items, issues, source_name, sourc
             result=net_vendors.get(normalize_code(code))
         status=_status_for_opening(result)
         reason=(result.reason if result else "전월 원본 상세 행과 대사결과 연결 확인 필요")
-        row_issues=[issue.reason for issue in issues
+        row_issues=[issue_detail(issue) for issue in issues
                     if issue.source=="명세서" and issue.sheet==source_sheet
                     and issue.row==source_row]
         if row_issues:
             status="확인 필요"
             reason=" · ".join(row_issues)
-        if normalized in correction_vendors:
+        if opening_index in scoped_prior:
             status=correction_status
-            reason="같은 거래처에 오발행·취소 의심 전표가 있어 원전표·재발행·지급 연결 확인 필요 · "+reason
+            reason=scoped_prior[opening_index]+" · "+reason
         if status=="전월 이월":
             candidates=sorted(raw_name_codes.get(normalize_text(name),set())-{normalized})
             if normalized not in raw_codes and candidates:
@@ -129,6 +176,7 @@ def build_month_end_plan(opening, results, new_items, issues, source_name, sourc
                 reason=(f"거래처코드 차이: 명세서 {code} / 원장 {', '.join(candidates)}"
                         " · 거래처명은 같지만 같은 업체인지 확인 필요")
         records.append(StatementRow(code,name,desc,amount,when,status,source_row,extras))
+        opening_records[source_row]=records[-1]
         record_sources[id(records[-1])]=(source_name,source_row)
         if status in ("확인 필요","오타 의심",correction_status):
             status_reasons[id(records[-1])]=reason
@@ -147,7 +195,7 @@ def build_month_end_plan(opening, results, new_items, issues, source_name, sourc
         if result.journal is None:
             continue
         if (result.status==Status.MATCHED and result.rule!="CODE_AMOUNT_UNIQUE_WITH_NOTE"
-                and normalize_code(result.prior.vendor_code) not in correction_vendors):
+                and id(result.journal) not in scoped_raw):
             matched_debits[id(result.journal)]=result
             p=result.prior
             j=result.journal
@@ -210,13 +258,11 @@ def build_month_end_plan(opening, results, new_items, issues, source_name, sourc
             else:
                 status="당월 지급"
                 reason="더존 RAW 차변 · 개별 전월 발생건과 연결 미확정"
-        if normalize_code(line.vendor_code) in correction_vendors:
+        if id(line) in scoped_raw:
             status=correction_status
-            own_reason=correction_reviews.get(id(line))
+            own_reason=scoped_raw.get(id(line))
             if own_reason and own_reason not in reason:
                 reason=own_reason+" · "+reason
-            elif not own_reason:
-                reason="같은 거래처의 오발행·취소 의심 건과 원전표/재발행/지급 연결 확인 필요 · "+reason
         # Keep the original vendor grouping even if the RAW spells the name
         # differently. Do not silently approve the name discrepancy.
         source_vendor=(line.vendor_code,line.vendor_name)
@@ -231,6 +277,7 @@ def build_month_end_plan(opening, results, new_items, issues, source_name, sourc
         vendor_order.setdefault(vendor,len(vendor_order))
         records.append(StatementRow(vendor[0],vendor[1],line.description,
                                     amount,line.date,status,line.row_number,{}))
+        journal_records[id(line)]=records[-1]
         record_sources[id(records[-1])]=(
             source_files.get(id(line),"더존 Raw"),line.row_number
         )
@@ -245,7 +292,131 @@ def build_month_end_plan(opening, results, new_items, issues, source_name, sourc
                             source_files.get(id(line),"더존 Raw"),line.row_number))
 
     for issue in issues:
-        reviews.append(("입력 데이터 확인",issue.vendor_code,"",str(issue.raw_value),"",
-                        issue.reason,issue.source,issue.row))
+        reviews.append(("입력 데이터 확인",issue.vendor_code,"",issue.row_text or str(issue.raw_value),"",
+                        issue_detail(issue),issue.source,issue.row))
     records.sort(key=lambda record:vendor_order[(record.vendor_code,record.vendor_name)])
-    return MonthEndPlan(records,audits,offsets,reviews,len(seen),status_reasons,record_sources)
+    balances=build_balance_checks(opening,records,sources,source_files,issues)
+    for check in balances:
+        if check[8]=="계산 불일치" or check[11]=="원장 차액 확인":
+            ledger_text=("원장 비교 미확정" if check[10] is None
+                         else f"원장 차액 {check[10]:,.0f}원")
+            reviews.append(("잔액 확인",check[0],check[1],"거래처 잔액 검증",_amount(check[6]),
+                            f"계산 차액 {check[7]:,.0f}원 / {ledger_text} · {check[12]}","거래처 소계",None))
+    status_notes,subtotal_notes,link_notes=_offset_explanations(
+        records,balances,net_vendors,results,matched_debits,opening_records,
+        journal_records,source_name,source_sheet,correction_status,status_reasons,issues)
+    return MonthEndPlan(records,audits,offsets,reviews,len(seen),status_reasons,record_sources,balances,
+                        status_notes,subtotal_notes,link_notes)
+
+
+_VENDOR_DOUBT=("코드 오타","거래처코드 차이","다른 거래처코드","거래처명 오타","거래처명 차이","원장 거래처명")
+
+
+def _offset_explanations(records, balances, net_vendors, results, matched_debits,
+                         opening_records, journal_records, source_name, source_sheet,
+                         correction_status, status_reasons, issues=()):
+    """Short texts for the status column: what each row was offset against.
+
+    Display only. Confirmed one-to-one pairs are linked; for vendors whose net
+    balance was verified, same-month claims/payments are shown as *candidates*
+    (never as a confirmed allocation); each vendor subtotal gets its arithmetic.
+    """
+    status_notes={}
+    subtotal_notes={}
+    link_notes={}
+    by_vendor={}
+    for rec in records:
+        by_vendor.setdefault(normalize_code(rec.vendor_code),[]).append(rec)
+
+    verified={code for code,result in net_vendors.items()
+              if result.status==Status.SIGNED_NET_AUTO}
+    heads={"순잔액 대사":"순잔액 대사","당월 지급":"당월 지급","당월 발생":"당월 신규"}
+    groups_by_vendor={}
+    for code,vendor_records in by_vendor.items():
+        by_id={id(r):r for r in vendor_records}
+        # Rows that offset each other: a pair, or several rows of one item adding up to 0.
+        # Not touched: engine-confirmed pairs, suspected cancellations, and rows whose
+        # vendor the engine doubts (a code or name typo): whether that payment belongs to
+        # this claim at all is then the open question, so no "offset" is suggested.
+        sets=offset_sets([
+            (id(r),r.description,r.amount) for r in vendor_records
+            if r.status not in ("대사 일치",correction_status)
+            and not any(word in status_reasons.get(id(r),"") for word in _VENDOR_DOUBT)])
+        in_set={key for found in sets for key in found.keys}
+        for found in sets:
+            for key in found.keys:
+                rec=by_id[key]
+                partners=tuple(k for k in found.keys if k!=key)
+                suffix=(" (월만 다름)" if found.kind=="pair"
+                        and differs_only_by_month(rec.description,by_id[partners[0]].description)
+                        else "")
+                # A net vendor's rows have no item-level judgement of their own, so the
+                # wording replaces the generic one. Other rows keep the engine's own
+                # status line (which may still say "확인 필요") and get a line underneath.
+                replace=code in verified and rec.status in heads
+                link_notes[key]=LinkNote(
+                    heads[rec.status] if replace else "","",partners,True,suffix,
+                    together=found.kind in ("group","mixed"),append=not replace,
+                    candidate=found.kind=="mixed")
+        if code not in verified:
+            continue
+        # Month groups (candidates) for the rest of a verified net vendor's rows.
+        open_records=[r for r in vendor_records if id(r) not in in_set]
+        groups=month_groups(
+            [(r.description,r.amount) for r in open_records if r.status=="순잔액 대사"],
+            [(r.description,-r.amount) for r in open_records if r.status=="당월 지급"],
+        )
+        groups_by_vendor[code]=groups
+        claims_of={}
+        payments_of={}
+        for rec in open_records:
+            month=month_token(rec.description)
+            if rec.status=="순잔액 대사" and month in groups:
+                claims_of.setdefault(month,[]).append(rec)
+            elif rec.status=="당월 지급":
+                if month in groups:
+                    payments_of.setdefault(month,[]).append(rec)
+                else:
+                    status_notes[id(rec)]="당월 지급 · 순잔액에서 차감\n건별 연결 미확정"
+        # Each claim says which payments it is a candidate to be offset by, and vice versa.
+        for month in groups:
+            claim_ids=tuple(id(r) for r in claims_of.get(month,[]))
+            payment_ids=tuple(id(r) for r in payments_of.get(month,[]))
+            for rec in claims_of.get(month,[]):
+                link_notes[id(rec)]=LinkNote(f"순잔액 대사 · {month}월 묶음","지급",payment_ids,False)
+            for rec in payments_of.get(month,[]):
+                link_notes[id(rec)]=LinkNote(f"당월 지급 · {month}월 묶음",f"{month}월 청구",claim_ids,False)
+
+    review_statuses=("확인 필요","오타 의심",correction_status)
+    for check in balances:
+        code,opening_total,credit,debit,expected,output,calculation=(
+            check[0],check[2],check[3],check[4],check[5],check[6],check[8])
+        vendor_records=by_vendor.get(code,[])
+        if not vendor_records or (credit==0 and debit==0):
+            continue
+        first=vendor_records[0]
+        subtotal_notes[(first.vendor_code,first.vendor_name)]=VendorNote(
+            opening=opening_total,credit=credit,debit=debit,closing=output,
+            expected=expected,
+            state={"계산 일치":"ok","계산 불일치":"mismatch"}.get(calculation,"hold"),
+            review=any(r.status in review_statuses for r in vendor_records),
+            groups=tuple(groups_by_vendor.get(code,{}).values()),
+            hold_cause=hold_cause(code,issues) if calculation=="입력 확인 필요" else "",
+        )
+
+    for result in results:
+        journal=result.journal
+        if journal is None or id(journal) not in matched_debits:
+            continue
+        prior=result.prior
+        if prior.source.file_name!=source_name or prior.source.sheet!=source_sheet:
+            continue
+        opening_rec=opening_records.get(prior.source.row)
+        journal_rec=journal_records.get(id(journal))
+        if (opening_rec is not None and journal_rec is not None
+                and opening_rec.status=="대사 일치" and journal_rec.status=="대사 일치"):
+            suffix=(" (월만 다름)"
+                    if differs_only_by_month(opening_rec.description,journal_rec.description) else "")
+            link_notes[id(opening_rec)]=LinkNote("자동 대사","",(id(journal_rec),),True,suffix)
+            link_notes[id(journal_rec)]=LinkNote("자동 대사","",(id(opening_rec),),True,suffix)
+    return status_notes,subtotal_notes,link_notes

@@ -1,7 +1,9 @@
+import re
 from collections import defaultdict
 from decimal import Decimal
 from .models import JournalLine, NewPayable, PayableItem, ReconcileResult, Status
 from .normalization import normalize_code, normalize_text
+from .offset_hints import differs_only_by_month
 
 
 def journal_correction_reviews(lines):
@@ -31,6 +33,57 @@ def journal_correction_reviews(lines):
         if reasons:
             reviews[id(line)]="오발행·취소 의심 · "+" · ".join(reasons)
     return reviews
+
+
+def correction_scope(lines, openings):
+    """Return affected RAW ids and opening indices; never confirm cancellation pairs.
+
+    Openings are (code, description, amount). Equal amount OR the same substantive
+    description is a review candidate. A generic unmatched correction stays vendor
+    wide because its allocation cannot be inferred. Dates are evidence, not proof.
+    """
+    seeds=journal_correction_reviews(lines)
+    affected=dict(seeds)
+    prior={}
+    def description(value):
+        text=normalize_text(value)
+        text=re.sub("오발행|오청구|발행취소|청구취소|전표취소|지급취소|취소전표|역분개|수정발행|정정발행|재발행", "", text)
+        return re.sub(r"[\W_]+", "", text).removesuffix("건")
+    # Normalize every row once and group by vendor: the cost no longer grows with
+    # (corrections x all rows) and the regex clean-up is not repeated per seed.
+    raw_by_code=defaultdict(list)
+    for line in lines:
+        raw_by_code[normalize_code(line.vendor_code)].append(
+            (line,normalize_code(line.account_code),description(line.description),
+             abs(line.credit-line.debit)))
+    opening_by_code=defaultdict(list)
+    for i,(vendor,text,value) in enumerate(openings):
+        opening_by_code[normalize_code(vendor)].append((i,description(text),abs(value)))
+    for seed in lines:
+        if id(seed) not in seeds:
+            continue
+        code=normalize_code(seed.vendor_code)
+        account=normalize_code(seed.account_code)
+        amount=abs(seed.credit-seed.debit)
+        desc=description(seed.description)
+        def related(text, value):
+            return value==amount or (bool(desc) and text==desc)
+        raws=[line for line,line_account,text,value in raw_by_code[code]
+              if line is not seed and line_account==account and related(text,value)]
+        indices=[i for i,text,value in opening_by_code[code] if related(text,value)]
+        fallback=not raws and not indices
+        if fallback:
+            raws=[line for line,*_ in raw_by_code[code]]
+            indices=[i for i,*_ in opening_by_code[code]]
+        reason=(f"오발행·취소 의심 전표: RAW {seed.row_number}행 / {seed.date} / "
+                f"{seed.description} / {seed.credit-seed.debit:,.0f}원 · "
+                + ("관련 거래를 특정할 수 없어 거래처 단위 확인" if fallback else
+                   "동일 금액 또는 적요의 연결 후보 · 취소/재발행/지급 자동 확정 안 함"))
+        for line in raws:
+            affected.setdefault(id(line),reason)
+        for i in indices:
+            prior.setdefault(i,reason)
+    return affected,prior
 
 
 def _single_edit_or_transposition(left: str, right: str) -> bool:
@@ -113,8 +166,13 @@ def reconcile(prior_items: list[PayableItem], journal_lines: list[JournalLine]) 
     used: set[int] = set()
     results: list[ReconcileResult] = []
     prior_key_counts: dict[tuple[str, Decimal], int] = defaultdict(int)
+    # Group once: the "competing partial payment" check below must not rescan every prior
+    # item (and re-normalise its vendor code) for each candidate, which is quadratic.
+    prior_by_vendor: dict[str, list[tuple[PayableItem, str]]] = defaultdict(list)
     for item in prior_items:
-        prior_key_counts[(normalize_code(item.vendor_code), item.amount)] += 1
+        vendor = normalize_code(item.vendor_code)
+        prior_key_counts[(vendor, item.amount)] += 1
+        prior_by_vendor[vendor].append((item, normalize_text(item.description)))
 
     for item in prior_items:
         key = (normalize_code(item.vendor_code), item.amount)
@@ -131,12 +189,12 @@ def reconcile(prior_items: list[PayableItem], journal_lines: list[JournalLine]) 
         if len(candidates) == 1:
             line=candidates[0]
             # A same-amount debit might settle a different opening item partially.
+            line_description = normalize_text(line.description)
             competing_prior = any(
                 other is not item
-                and normalize_code(other.vendor_code) == key[0]
                 and other.amount > line.debit
-                and normalize_text(other.description) == normalize_text(line.description)
-                for other in prior_items
+                and other_description == line_description
+                for other, other_description in prior_by_vendor[key[0]]
             )
             if competing_prior and normalize_text(item.description) != normalize_text(line.description):
                 results.append(ReconcileResult(
@@ -151,15 +209,26 @@ def reconcile(prior_items: list[PayableItem], journal_lines: list[JournalLine]) 
             same_desc=normalize_text(line.description) == normalize_text(item.description)
             notes=[]
             if not same_name:
-                notes.append("거래처명 오타 의심" if _text_typo(line.vendor_name,item.vendor_name) else "거래처명 차이")
-            if not same_desc:
-                notes.append("적요 오타 의심" if _text_typo(line.description,item.description) else "적요 차이")
+                notes.append(("거래처명 오타 의심" if _text_typo(line.vendor_name,item.vendor_name) else "거래처명 차이") + f": 명세서 ‘{item.vendor_name}’ / 원장 ‘{line.vendor_name}’")
+            # Same item, only the month number differs ("7월 …_GS팀" paid as "8월 …_GS팀"):
+            # not a description error, the pairing stays a clean automatic match.
+            month_only=(not same_desc
+                        and differs_only_by_month(item.description,line.description))
+            if not same_desc and not month_only:
+                notes.append(("적요 오타 의심" if _text_typo(line.description,item.description) else "적요 차이") + f": 명세서 ‘{item.description}’ / 원장 ‘{line.description}’")
 
             if notes:
                 results.append(ReconcileResult(
                     Status.MATCHED, item, line,
                     "거래처코드·금액이 유일하게 일치 · 참고: " + " / ".join(notes),
                     "CODE_AMOUNT_UNIQUE_WITH_NOTE"
+                ))
+            elif month_only:
+                results.append(ReconcileResult(
+                    Status.MATCHED, item, line,
+                    "거래처코드·금액이 유일하게 일치 · 적요는 월만 다름: "
+                    f"명세서 ‘{item.description}’ / 원장 ‘{line.description}’",
+                    "CODE_AMOUNT_UNIQUE_MONTH_ONLY"
                 ))
             else:
                 results.append(ReconcileResult(
@@ -282,14 +351,18 @@ def new_payables(
         normalize_code(r.prior.vendor_code) for r in prior_results
         if r.status == Status.SIGNED_NET_AUTO
     }
+    # Index the spare debits once per vendor (rescanning them for every credit is quadratic).
+    debits_by_vendor = defaultdict(list)
+    for d in spare_debits:
+        debits_by_vendor[normalize_code(d.vendor_code)].append((normalize_text(d.description), d))
     new_items = []
     for line in credits:
         code = normalize_code(line.vendor_code)
         if code in aggregate_vendors:
             continue
         key = (code, normalize_text(line.description))
-        vendor_debits = [d for d in spare_debits if normalize_code(d.vendor_code) == code]
-        same_desc_debits = [d for d in vendor_debits if normalize_text(d.description) == key[1]]
+        vendor_debits = [d for _, d in debits_by_vendor.get(code, ())]
+        same_desc_debits = [d for desc, d in debits_by_vendor.get(code, ()) if desc == key[1]]
         reason = ""
         if not allow_auto:
             reason = "입력 데이터 확인 항목이 있어 신규 발생분 자동 이월 보류"

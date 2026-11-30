@@ -47,13 +47,13 @@ class ScopedInputIssueTests(unittest.TestCase):
             signed=next(r for r in run.results if r.prior.vendor_code=="001111")
             self.assertEqual(signed.status,Status.SIGNED_NET_AUTO)
 
-    def test_unknown_vendor_identity_retains_global_hold(self):
+    def test_unknown_vendor_identity_is_reported_but_does_not_hold_everything(self):
         with tempfile.TemporaryDirectory() as folder:
             run=self.run_case(folder,unknown_identity=True)
             self.assertTrue(any(not issue.vendor_code for issue in run.issues))
-            self.assertTrue(all(not item.auto_carry for item in run.new_items))
+            self.assertTrue(any(item.auto_carry for item in run.new_items))
             signed=next(r for r in run.results if r.prior.vendor_code=="001111")
-            self.assertEqual(signed.status,Status.SIGNED_OPENING_REVIEW)
+            self.assertEqual(signed.status,Status.SIGNED_NET_AUTO)
 
     def test_text_negative_with_valid_subtotal_is_not_an_input_error(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -61,6 +61,28 @@ class ScopedInputIssueTests(unittest.TestCase):
             self.assertEqual(run.issues,[])
             self.assertTrue(all(item.auto_carry for item in run.new_items))
             self.assertTrue(all(r.status!=Status.SIGNED_OPENING_REVIEW for r in run.results))
+
+    def test_review_data_names_the_cause_of_a_hold(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run=self.run_case(folder)
+            prior=Path(folder)/"prior.xlsx";raw=Path(folder)/"raw.xlsx"
+            output=Path(folder)/"result.xlsx"
+            write_month_end_statement(
+                output,[prior],run.results,run.new_items,run.issues,run.period,
+                standalone_debits=run.standalone_debits,
+                journal_items=run.journal_items,journal_sources=run.journal_sources,
+                source_paths=[prior,raw])
+            wb=load_workbook(output)
+            try:
+                row=next(r for r in wb["검토필요"].iter_rows(min_row=2)
+                         if r[0].value=="입력 데이터 확인" and "'소계'" in r[5].value)
+                self.assertIn("기대:",row[5].value)
+                self.assertIn("실제:",row[5].value)
+                self.assertIn("002222",row[5].value)
+                self.assertIn("/",row[3].value)   # the row's own content, not just one cell
+                self.assertTrue(any("원인:" in str(row[5].value) for row in wb["26.08 당월명세서"].iter_rows()))
+            finally:
+                wb.close()
 
     def test_generated_status_limits_input_hold_to_known_vendor(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -77,7 +99,7 @@ class ScopedInputIssueTests(unittest.TestCase):
             )
             wb=load_workbook(output)
             try:
-                new_rows=[row for row in wb["26.08"].iter_rows()
+                new_rows=[row for row in wb["26.08 당월명세서"].iter_rows()
                           if row[3].value=="8월 신규"]
                 self.assertEqual(len(new_rows),3)
                 self.assertIn("입력",new_rows[0][5].value)
